@@ -43,6 +43,8 @@ from ..utils import (
     get_ptr_as_int64,
     get_sm_version,
     row_reduce_sum_multirow,
+    row_reduce_sum_cuda_coop,
+    is_cuda_coop_cute_available,
     predicate_k,
     make_tv_layout,
     _torch_dtype_to_str,
@@ -68,6 +70,7 @@ class RMSNormKernel:
         H: int,
         weight_bias: float = 0.0,
         sm_version: int | None = None,
+        use_cuda_coop_reduction: bool = False,
     ):
         self.dtype = dtype
         self.H = H
@@ -88,6 +91,19 @@ class RMSNormKernel:
         self.num_threads = self._compute_num_threads(self.H_per_cta)
         self.rows_per_block = self.num_threads // self.threads_per_row
         self.warps_per_row = max(self.threads_per_row // 32, 1)
+
+        if use_cuda_coop_reduction and not is_cuda_coop_cute_available():
+            raise RuntimeError(
+                "cuda.coop.cutlass.cute is required for use_cuda_coop_reduction=True"
+            )
+        if use_cuda_coop_reduction and (
+            self.rows_per_block != 1 or self.cluster_n != 1
+        ):
+            raise ValueError(
+                "cuda.coop RMSNorm reduction is currently supported only for "
+                "one-row, non-cluster CTA tiles"
+            )
+        self.use_cuda_coop_reduction = use_cuda_coop_reduction
 
         self.num_vec_blocks = max(
             1,
@@ -273,7 +289,10 @@ class RMSNormKernel:
                 byte_alignment=16,
             )
 
-        if cutlass.const_expr(cluster_n == 1):
+        if cutlass.const_expr(self.use_cuda_coop_reduction):
+            reduction_buffer = None
+            mbar_ptr = None
+        elif cutlass.const_expr(cluster_n == 1):
             reduction_buffer = smem.allocate_tensor(
                 Float32,
                 cute.make_layout((rows_per_block, warps_per_row)),
@@ -381,9 +400,19 @@ class RMSNormKernel:
 
         x = tXrX.load().to(Float32)
         x_sq = x * x
-        sum_sq = row_reduce_sum_multirow(
-            x_sq, threads_per_row, reduction_buffer, mbar_ptr, cluster_n
-        )
+        if cutlass.const_expr(self.use_cuda_coop_reduction):
+            coop_temp_storage_offset = (
+                self.rows_per_block * self.cols_per_tile * (self.dtype.width // 8)
+                if self.use_async_copy
+                else 0
+            )
+            sum_sq = row_reduce_sum_cuda_coop(
+                x_sq, threads_per_row, coop_temp_storage_offset
+            )
+        else:
+            sum_sq = row_reduce_sum_multirow(
+                x_sq, threads_per_row, reduction_buffer, mbar_ptr, cluster_n
+            )
 
         mean_sq = sum_sq / Float32(H)
         rstd = cute.math.rsqrt(mean_sq + eps, fastmath=True)
@@ -391,7 +420,7 @@ class RMSNormKernel:
         if cutlass.const_expr(cluster_n > 1):
             cute.arch.cluster_arrive_relaxed()
             cute.arch.cluster_wait()
-        else:
+        elif not cutlass.const_expr(self.use_cuda_coop_reduction):
             cute.arch.barrier()
 
         # ===== Pass 2: Normalize and store output =====
@@ -1108,6 +1137,7 @@ def _get_compiled_rmsnorm_kernel(
     enable_pdl: bool,
     sm_version: int,
     contiguous: bool = True,
+    use_cuda_coop_reduction: bool = False,
 ):
     """Get a compiled RMSNorm kernel using TVM-FFI.
 
@@ -1116,7 +1146,13 @@ def _get_compiled_rmsnorm_kernel(
     arbitrary row strides at the cost of some performance.
     """
     dtype = get_cutlass_dtype(dtype_str)
-    kernel_obj = RMSNormKernel(dtype, H, weight_bias, sm_version=sm_version)
+    kernel_obj = RMSNormKernel(
+        dtype,
+        H,
+        weight_bias,
+        sm_version=sm_version,
+        use_cuda_coop_reduction=use_cuda_coop_reduction,
+    )
 
     # 64-bit M so row-index arithmetic (row * H) does not overflow when
     # M * H exceeds INT32_MAX.
@@ -1287,6 +1323,7 @@ def rmsnorm_cute(
     eps: float = 1e-6,
     weight_bias: float = 0.0,
     enable_pdl: bool = False,
+    use_cuda_coop_reduction: bool = False,
 ) -> None:
     """CuTe DSL RMSNorm implementation.
 
@@ -1319,6 +1356,7 @@ def rmsnorm_cute(
         enable_pdl,
         get_sm_version(input.device),
         contiguous=is_contiguous,
+        use_cuda_coop_reduction=use_cuda_coop_reduction,
     )
     kernel(input_2d, weight, out_2d, M, eps)
 

@@ -132,7 +132,7 @@ def parse_norm_args(line, parser):
         required=False,
         nargs="+",
         default=["cuda"],
-        choices=["cuda", "cute-dsl"],
+        choices=["cuda", "cute-dsl", "cute-dsl-coop"],
         help="Backend to test. Default: cuda. Use cute-dsl for FP4 quantization.",
     )
     # FP4 quantization specific arguments (for rmsnorm_fp4quant, add_rmsnorm_fp4quant)
@@ -272,6 +272,19 @@ def testRmsnorm(args):
             return flashinfer.rmsnorm(
                 input_tensor, weight, eps=eps, enable_pdl=enable_pdl
             )
+        elif backend == "cute-dsl-coop":
+            from flashinfer.norm.kernels.rmsnorm import rmsnorm_cute
+
+            out = torch.empty_like(input_tensor)
+            rmsnorm_cute(
+                input_tensor,
+                weight,
+                out,
+                eps=eps,
+                enable_pdl=enable_pdl,
+                use_cuda_coop_reduction=True,
+            )
+            return out
         else:
             raise ValueError(f"Unsupported backend: {backend}")
 

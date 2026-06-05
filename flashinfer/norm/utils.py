@@ -39,6 +39,11 @@ from cutlass._mlir.dialects import llvm
 
 from ..cute_dsl.utils import get_cutlass_dtype, get_num_sm
 
+try:
+    import cuda.coop.cutlass.cute as _cuda_coop_cute
+except ImportError:
+    _cuda_coop_cute = None
+
 
 # =============================================================================
 # Constants
@@ -46,6 +51,11 @@ from ..cute_dsl.utils import get_cutlass_dtype, get_num_sm
 
 FLOAT8_E4M3_MAX = 448.0  # Maximum value representable in FP8 E4M3
 COPY_BITS = 128  # 128-bit vectorized loads
+
+
+def is_cuda_coop_cute_available() -> bool:
+    """Return whether the experimental cuda.coop.cutlass.cute hooks are importable."""
+    return _cuda_coop_cute is not None
 
 
 # =============================================================================
@@ -576,6 +586,31 @@ def row_reduce_sum_multirow(
             )
     else:
         return warp_val
+
+
+@cute.jit
+def row_reduce_sum_cuda_coop(
+    x: cute.TensorSSA,
+    threads_per_row: cutlass.Constexpr[int],
+    temp_storage_dynamic_byte_offset: cutlass.Constexpr[int],
+) -> Float32:
+    """Row reduction using cuda.coop.cutlass.cute for one-row-per-CTA RMSNorm tiles."""
+    warps_per_row = max(threads_per_row // 32, 1)
+    temp_storage = _cuda_coop_cute.TempStorage(
+        size_in_bytes=warps_per_row * 4,
+        dynamic_byte_offset=temp_storage_dynamic_byte_offset,
+        sharing="shared",
+    )
+    local_val = x.reduce(
+        cute.ReductionOp.ADD, init_val=Float32(0.0), reduction_profile=0
+    )
+    return _cuda_coop_cute.row_sum(
+        local_val,
+        rows_per_block=1,
+        warps_per_row=warps_per_row,
+        temp_storage=temp_storage,
+        launch_metadata={"threads_per_block": threads_per_row},
+    )
 
 
 # =============================================================================
