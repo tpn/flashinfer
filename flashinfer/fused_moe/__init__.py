@@ -267,6 +267,11 @@ from .kimi_k3_fused_router import (  # noqa: F401
     prepare_kimi_k3_fused_router as prepare_kimi_k3_fused_router,
 )
 
+from .tcgen05_coop_router import (  # noqa: F401
+    is_tcgen05_fused_router_supported as is_tcgen05_fused_router_supported,
+    tcgen05_fused_router_topk_softmax as tcgen05_fused_router_topk_softmax,
+)
+
 from .hash_topk import (  # noqa: F401
     hash_topk as hash_topk,
 )
@@ -571,6 +576,8 @@ __all__ = [
     "allocate_kimi_k3_route_plan",
     "kimi_k3_fused_router",
     "prepare_kimi_k3_fused_router",
+    "is_tcgen05_fused_router_supported",
+    "tcgen05_fused_router_topk_softmax",
     "hash_topk",
     "alphamoe_nvfp4_aligned_moe",
     "alphamoe_nvfp4_routed_moe",
