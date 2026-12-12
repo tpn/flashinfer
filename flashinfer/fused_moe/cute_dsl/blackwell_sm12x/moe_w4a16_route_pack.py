@@ -1,15 +1,27 @@
-"""Triton route-packing kernels for W4A16 MoE."""
+"""Route-packing kernels for W4A16 MoE (``cuda.coop.cutlass`` with Triton fallback)."""
 
 from __future__ import annotations
+
+import logging
 
 import triton
 import triton.language as tl
 import torch
 
+from flashinfer.cute_dsl.availability import (
+    is_cuda_coop_cutlass_available,
+    is_cute_dsl_arch_supported,
+)
+from flashinfer.utils import get_compute_capability
+
 from .moe_w4a16_host import (
     max_packed_route_slots,
     route_pack_numel_capacity,
 )
+
+logger = logging.getLogger(__name__)
+_COOP_FALLBACK_WARNED = False
+_MAX_COOP_EXPERTS = 2048
 
 
 _COUNT_BLOCK_T = 256
@@ -40,10 +52,9 @@ def _w4a16_route_count_kernel(
     sort kernel (expert_map aware). Writes ``counts[NUM_EXPERTS]``."""
     pid = tl.program_id(0)
     offsets = pid * BLOCK_T + tl.arange(0, BLOCK_T)
-    raw_ids = tl.load(topk_ids + offsets, mask=offsets < live_numel, other=-1).to(
-        tl.int32
-    )
-    valid = (offsets < live_numel) & (raw_ids >= 0) & (raw_ids < NUM_EXPERTS)
+    stored_ids = tl.load(topk_ids + offsets, mask=offsets < live_numel, other=-1)
+    valid = (offsets < live_numel) & (stored_ids >= 0) & (stored_ids < NUM_EXPERTS)
+    raw_ids = tl.where(valid, stored_ids, -1).to(tl.int32)
     ids = raw_ids
     if HAS_EXPERT_MAP:
         safe_ids = tl.minimum(tl.maximum(raw_ids, 0), NUM_EXPERTS - 1)
@@ -170,10 +181,9 @@ def _pack_topk_routes_small_prefix_kernel(
     route_offsets = tl.arange(0, BLOCK_T)
     for start in tl.range(0, NUMEL_CAPACITY, BLOCK_T):
         offsets = start + route_offsets
-        raw_ids = tl.load(topk_ids + offsets, mask=offsets < live_numel, other=-1).to(
-            tl.int32
-        )
-        valid = (offsets < live_numel) & (raw_ids >= 0) & (raw_ids < NUM_EXPERTS)
+        stored_ids = tl.load(topk_ids + offsets, mask=offsets < live_numel, other=-1)
+        valid = (offsets < live_numel) & (stored_ids >= 0) & (stored_ids < NUM_EXPERTS)
+        raw_ids = tl.where(valid, stored_ids, -1).to(tl.int32)
         ids = raw_ids
         if HAS_EXPERT_MAP:
             safe_ids = tl.minimum(tl.maximum(raw_ids, 0), NUM_EXPERTS - 1)
@@ -239,10 +249,9 @@ def _pack_topk_routes_prefix_kernel(
     route_offsets = tl.arange(0, BLOCK_T)
     for start in tl.range(0, NUMEL_CAPACITY, BLOCK_T):
         offsets = start + route_offsets
-        raw_ids = tl.load(topk_ids + offsets, mask=offsets < live_numel, other=-1).to(
-            tl.int32
-        )
-        valid = (offsets < live_numel) & (raw_ids >= 0) & (raw_ids < NUM_EXPERTS)
+        stored_ids = tl.load(topk_ids + offsets, mask=offsets < live_numel, other=-1)
+        valid = (offsets < live_numel) & (stored_ids >= 0) & (stored_ids < NUM_EXPERTS)
+        raw_ids = tl.where(valid, stored_ids, -1).to(tl.int32)
         ids = raw_ids
         if HAS_EXPERT_MAP:
             safe_ids = tl.minimum(tl.maximum(raw_ids, 0), NUM_EXPERTS - 1)
@@ -278,10 +287,9 @@ def _pack_topk_routes_sort_kernel(
 ):
     pid = tl.program_id(0)
     offsets = pid * BLOCK_T + tl.arange(0, BLOCK_T)
-    raw_ids = tl.load(topk_ids + offsets, mask=offsets < live_numel, other=-1).to(
-        tl.int32
-    )
-    valid = (offsets < live_numel) & (raw_ids >= 0) & (raw_ids < NUM_EXPERTS)
+    stored_ids = tl.load(topk_ids + offsets, mask=offsets < live_numel, other=-1)
+    valid = (offsets < live_numel) & (stored_ids >= 0) & (stored_ids < NUM_EXPERTS)
+    raw_ids = tl.where(valid, stored_ids, -1).to(tl.int32)
     ids = raw_ids
     if HAS_EXPERT_MAP:
         safe_ids = tl.minimum(tl.maximum(raw_ids, 0), NUM_EXPERTS - 1)
@@ -290,6 +298,30 @@ def _pack_topk_routes_sort_kernel(
 
     ranks = tl.atomic_add(expert_offsets + ids, 1, sem="relaxed", mask=valid)
     tl.store(packed_route_indices + ranks, offsets, mask=valid)
+
+
+def _can_use_coop_route_pack(
+    topk_ids: torch.Tensor,
+    block_size: int,
+    num_experts: int,
+    expert_map: torch.Tensor | None,
+) -> bool:
+    if not is_cuda_coop_cutlass_available():
+        return False
+    if not topk_ids.is_cuda or topk_ids.dtype not in (torch.int32, torch.int64):
+        return False
+    if int(block_size) <= 0 or not (1 <= int(num_experts) <= _MAX_COOP_EXPERTS):
+        return False
+    if expert_map is not None:
+        if (
+            not expert_map.is_cuda
+            or expert_map.device != topk_ids.device
+            or expert_map.dtype not in (torch.int32, torch.int64)
+            or int(expert_map.numel()) < int(num_experts)
+        ):
+            return False
+    major, minor = get_compute_capability(topk_ids.device)
+    return major >= 8 and is_cute_dsl_arch_supported(major, minor)
 
 
 def pack_topk_routes_by_expert(
@@ -367,6 +399,32 @@ def pack_topk_routes_by_expert(
         block_expert_ids.fill_(-1)
         packed_route_count.zero_()
         return packed_route_indices, block_expert_ids, packed_route_count
+
+    if _can_use_coop_route_pack(
+        topk_ids, int(block_size), int(num_experts), expert_map
+    ):
+        try:
+            from .moe_w4a16_route_pack_cute import pack_topk_routes_by_expert_coop
+
+            return pack_topk_routes_by_expert_coop(
+                topk_ids,
+                int(block_size),
+                int(num_experts),
+                expert_map=expert_map,
+                packed_route_indices=packed_route_indices,
+                block_expert_ids=block_expert_ids,
+                packed_route_count=packed_route_count,
+                expert_offsets=expert_offsets,
+            )
+        except Exception as exc:  # noqa: BLE001 -- graceful runtime fallback to Triton
+            global _COOP_FALLBACK_WARNED
+            if not _COOP_FALLBACK_WARNED:
+                _COOP_FALLBACK_WARNED = True
+                logger.warning(
+                    "Falling back to Triton W4A16 route packing after "
+                    "cuda.coop.cutlass compilation error: %s",
+                    exc,
+                )
 
     block_e = _next_power_of_2(num_experts)
     sort_grid = (triton.cdiv(numel, _SORT_BLOCK_T),)

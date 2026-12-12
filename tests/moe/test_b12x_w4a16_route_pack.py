@@ -330,3 +330,282 @@ def test_w4a16_workspace_route_buffers_cover_route_pack_capacity(monkeypatch):
         required = max_packed_route_slots(numel_capacity, block_size, num_experts)
         assert slots >= required
         assert blocks >= (required + block_size - 1) // block_size
+
+
+def _assert_valid_route_pack(
+    topk_ids: torch.Tensor,
+    block_size: int,
+    num_experts: int,
+    outputs: tuple[torch.Tensor, torch.Tensor, torch.Tensor],
+    expert_map: torch.Tensor | None = None,
+) -> None:
+    local_packed_routes, local_block_experts, local_packed_route_count = outputs
+    (
+        expected_ids,
+        expected_valid,
+        expected_packed_route_count,
+        expected_block_experts,
+    ) = _expected_route_pack(topk_ids, block_size, num_experts, expert_map)
+
+    sentinel = int(topk_ids.numel())
+    valid = int(expected_packed_route_count.item())
+    valid_blocks = valid // block_size
+    assert torch.equal(local_packed_route_count.cpu(), expected_packed_route_count)
+    assert torch.equal(local_block_experts[:valid_blocks].cpu(), expected_block_experts)
+    assert bool(torch.all(local_block_experts[valid_blocks:] == -1).item())
+    assert bool(torch.all(local_packed_routes[valid:] == sentinel).item())
+
+    host_packed_routes = local_packed_routes[:valid].detach().cpu().to(torch.int64)
+    host_route_payload = host_packed_routes[host_packed_routes < sentinel]
+    assert host_route_payload.numel() == int(expected_valid.sum().item())
+    assert torch.equal(
+        host_route_payload.sort().values,
+        torch.nonzero(expected_valid, as_tuple=False).flatten(),
+    )
+    for block, expert in enumerate(expected_block_experts.tolist()):
+        block_routes = host_packed_routes[block * block_size : (block + 1) * block_size]
+        payload = block_routes[block_routes < sentinel]
+        padding = block_routes[block_routes >= sentinel]
+        assert bool(torch.all(padding == sentinel).item())
+        if payload.numel() > 0:
+            assert bool(torch.all(expected_ids[payload] == expert).item())
+
+
+def test_cuda_coop_cutlass_availability_gating(monkeypatch) -> None:
+    """Verify toolchain gating respects env override and version/toolkit checks."""
+    import importlib.metadata
+    from types import SimpleNamespace
+
+    from flashinfer.cute_dsl import availability
+
+    availability.is_cuda_coop_cutlass_available.cache_clear()
+    try:
+        if availability.is_cuda_coop_cutlass_available():
+            monkeypatch.setenv("FLASHINFER_DISABLE_CUDA_COOP_CUTLASS", "1")
+            assert not availability.is_cuda_coop_cutlass_available()
+            monkeypatch.delenv("FLASHINFER_DISABLE_CUDA_COOP_CUTLASS", raising=False)
+            assert availability.is_cuda_coop_cutlass_available()
+
+        # Older nvidia-cutlass-dsl (< 4.9.0.dev1) must cleanly return False.
+        availability.is_cuda_coop_cutlass_available.cache_clear()
+        monkeypatch.setattr(
+            importlib.metadata,
+            "version",
+            lambda name: "4.8.0" if name == "nvidia-cutlass-dsl" else "0.1.0",
+        )
+        assert not availability.is_cuda_coop_cutlass_available()
+
+        # CUDA 12-only libs distribution must cleanly return False.
+        availability.is_cuda_coop_cutlass_available.cache_clear()
+        monkeypatch.setattr(
+            importlib.metadata,
+            "version",
+            lambda name: "4.9.0" if name == "nvidia-cutlass-dsl" else "0.1.0",
+        )
+        monkeypatch.setattr(
+            importlib.metadata,
+            "distributions",
+            lambda: [
+                SimpleNamespace(metadata={"Name": "nvidia-cutlass-dsl-libs-cu12"})
+            ],
+        )
+        assert not availability.is_cuda_coop_cutlass_available()
+    finally:
+        monkeypatch.undo()
+        availability.is_cuda_coop_cutlass_available.cache_clear()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize("backend", ["coop", "triton"])
+@pytest.mark.parametrize("ids_dtype", [torch.int32, torch.int64])
+def test_pack_topk_routes_coop_and_triton_fallback_parity(
+    backend: str,
+    ids_dtype: torch.dtype,
+    monkeypatch,
+) -> None:
+    """Verify both the cuda.coop.cutlass path and the gated Triton fallback."""
+    from flashinfer.cute_dsl.availability import is_cuda_coop_cutlass_available
+    from flashinfer.fused_moe.cute_dsl.blackwell_sm12x import (
+        moe_w4a16_route_pack as rp_mod,
+    )
+
+    if backend == "coop":
+        if not is_cuda_coop_cutlass_available():
+            pytest.skip("cuda.coop.cutlass toolchain unavailable")
+
+        def _forbid_triton(*_args, **_kwargs):
+            raise AssertionError("Triton fallback should not run when coop is active")
+
+        monkeypatch.setattr(rp_mod, "_pack_topk_routes_sort_kernel", _forbid_triton)
+    else:
+        monkeypatch.setenv("FLASHINFER_DISABLE_CUDA_COOP_CUTLASS", "1")
+        assert not is_cuda_coop_cutlass_available()
+
+    # Include negative IDs and >2^32 int64 IDs that would wrap to valid experts if narrowed early.
+    beyond = [(1 << 32) + 4, 1 << 32] if ids_dtype == torch.int64 else [99, 8]
+    topk_ids = torch.tensor(
+        [[0, -1, 4], [7, beyond[0], 4], [3, 3, -5], [beyond[1], 8, 1]],
+        dtype=ids_dtype,
+        device="cuda",
+    )
+    outputs = pack_topk_routes_by_expert(topk_ids, 4, 8)
+    _assert_valid_route_pack(topk_ids, 4, 8, outputs)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_pack_topk_routes_coop_edge_cases_and_cudagraph() -> None:
+    """Exercise all coop tiers: empty active stream, 100% skew, large E, streaming, and CUDA graphs."""
+    from flashinfer.cute_dsl.availability import is_cuda_coop_cutlass_available
+    from flashinfer.fused_moe.cute_dsl.blackwell_sm12x.moe_w4a16_host import (
+        max_packed_route_slots,
+        route_pack_numel_capacity,
+    )
+
+    if not is_cuda_coop_cutlass_available():
+        pytest.skip("cuda.coop.cutlass toolchain unavailable")
+
+    # 1. Zero active experts (all routes masked/invalid -> empty run_length_decode_into stream).
+    all_invalid = torch.full((19, 8), -1, dtype=torch.int32, device="cuda")
+    _assert_valid_route_pack(
+        all_invalid, 8, 256, pack_topk_routes_by_expert(all_invalid, 8, 256)
+    )
+
+    # 2. 100% single-expert collision and large expert counts (E=896, E=1024).
+    skewed = torch.zeros((257, 8), dtype=torch.int32, device="cuda")
+    _assert_valid_route_pack(
+        skewed, 32, 256, pack_topk_routes_by_expert(skewed, 32, 256)
+    )
+    large_e = (
+        torch.arange(64 * 16, dtype=torch.int32, device="cuda")
+        .reshape(64, 16)
+        .remainder_(1024)
+    )
+    _assert_valid_route_pack(
+        large_e, 8, 1024, pack_topk_routes_by_expert(large_e, 8, 1024)
+    )
+
+    # 3. Single-CTA streaming tier (numel > 8192 with exact workspace < 16 * num_experts).
+    stream_ids = (
+        torch.arange(1250 * 8, dtype=torch.int32, device="cuda")
+        .reshape(1250, 8)
+        .remainder_(1024)
+    )
+    exact_slots = max_packed_route_slots(stream_ids.numel(), 4, 1024)
+    assert exact_slots < 16 * 1024
+    exact_buf = torch.empty((exact_slots,), dtype=torch.int32, device="cuda")
+    _assert_valid_route_pack(
+        stream_ids,
+        4,
+        1024,
+        pack_topk_routes_by_expert(stream_ids, 4, 1024, packed_route_indices=exact_buf),
+    )
+
+    # 4. Multi-CTA large prefill CUDA Graph capture + input mutation + replay (M=4096, E=256, K=8).
+    m, topk, num_experts, block_size = 4096, 8, 256, 64
+    graph_ids = (
+        torch.arange(m * topk, dtype=torch.int32, device="cuda")
+        .reshape(m, topk)
+        .remainder_(num_experts)
+    )
+    expert_map = torch.full((num_experts,), -1, dtype=torch.int32, device="cuda")
+    expert_map[::2] = torch.arange(num_experts // 2, dtype=torch.int32, device="cuda")
+
+    cap = route_pack_numel_capacity(m * topk, topk=topk)
+    max_routes = max_packed_route_slots(cap, block_size, num_experts)
+    max_blocks = (max_routes + block_size - 1) // block_size
+    workspaces = {
+        "packed_route_indices": torch.empty(
+            max_routes, dtype=torch.int32, device="cuda"
+        ),
+        "block_expert_ids": torch.empty(max_blocks, dtype=torch.int32, device="cuda"),
+        "packed_route_count": torch.empty(1, dtype=torch.int32, device="cuda"),
+        "expert_offsets": torch.empty(
+            num_experts + 1, dtype=torch.int32, device="cuda"
+        ),
+    }
+
+    # Warmup compile outside graph capture, then capture and replay with mutated inputs.
+    pack_topk_routes_by_expert(
+        graph_ids, block_size, num_experts, expert_map=expert_map, **workspaces
+    )
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        captured_out = pack_topk_routes_by_expert(
+            graph_ids, block_size, num_experts, expert_map=expert_map, **workspaces
+        )
+    for buf in workspaces.values():
+        buf.fill_(-777)
+    graph_ids.add_(13).remainder_(num_experts)
+    graph.replay()
+    torch.cuda.synchronize()
+    _assert_valid_route_pack(
+        graph_ids, block_size, num_experts, captured_out, expert_map=expert_map
+    )
+
+
+def test_coop_nvrtc_family_arch_fallback(monkeypatch) -> None:
+    """Verify automatic family-conditional NVRTC target selection (e.g. Vera Rubin SM107 -> sm_100f)."""
+    from flashinfer.cute_dsl.availability import is_cuda_coop_cutlass_available
+
+    if not is_cuda_coop_cutlass_available():
+        pytest.skip("cuda.coop.cutlass toolchain unavailable")
+
+    import cutlass
+    import cutlass.cute as cute
+    from cuda.bindings import driver as cuda
+    from cutlass.cute.runtime import make_fake_compact_tensor
+    from flashinfer.fused_moe.cute_dsl.blackwell_sm12x import (
+        moe_w4a16_route_pack_cute as coop_rp,
+    )
+
+    monkeypatch.setattr(
+        coop_rp,
+        "_nvrtc_supported_archs",
+        lambda: frozenset({80, 90, 100, 103, 120, 121}),
+    )
+    assert coop_rp._resolve_coop_gpu_arch_override(10, 7) == "sm_100f"
+    assert coop_rp._resolve_coop_gpu_arch_override(10, 0) is None
+    assert coop_rp._resolve_coop_gpu_arch_override(10, 3) is None
+    assert coop_rp._resolve_coop_gpu_arch_override(12, 0) is None
+    assert coop_rp._resolve_coop_gpu_arch_override(12, 1) is None
+
+    # Once NVRTC natively lists 107, no family override is needed.
+    monkeypatch.setattr(
+        coop_rp,
+        "_nvrtc_supported_archs",
+        lambda: frozenset({80, 90, 100, 103, 107, 120, 121}),
+    )
+    assert coop_rp._resolve_coop_gpu_arch_override(10, 7) is None
+
+    # Cross-compile the actual single-CTA coop kernel for sm_100f to verify LTO-IR link succeeds.
+    launcher = coop_rp._build_single_cta_coop_launcher(
+        block_threads=256,
+        items_per_thread=1,
+        block_size=8,
+        num_experts=32,
+        has_expert_map=False,
+        streaming=False,
+    )
+    t_1d = make_fake_compact_tensor(
+        cutlass.Int32, (cute.sym_int(),), stride_order=(0,), assumed_align=4
+    )
+    t_cnt = make_fake_compact_tensor(
+        cutlass.Int32, (1,), stride_order=(0,), assumed_align=4
+    )
+    compiled = cute.compile(
+        launcher,
+        t_1d,
+        t_1d,
+        t_1d,
+        t_1d,
+        t_cnt,
+        t_1d,
+        cutlass.Int32(8),
+        cutlass.Int32(16),
+        cutlass.Int32(16),
+        cuda.CUstream(0),
+        options="--enable-tvm-ffi --gpu-arch sm_100f",
+        no_jit_engine=True,
+    )
+    assert compiled is not None
