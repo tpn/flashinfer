@@ -138,7 +138,13 @@ def test_strict_key_tracks_package_export_shadowing_a_submodule(
 
 @pytest.mark.cpu_only
 @pytest.mark.parametrize(
-    "dependency", ["apache-tvm-ffi", "torch", "nvidia-cutlass-dsl-libs-cu13"]
+    "dependency",
+    [
+        "apache-tvm-ffi",
+        "torch",
+        "nvidia-cutlass-dsl-libs-cu13",
+        "cuda-coop-cutlass",
+    ],
 )
 def test_compiler_fingerprint_tracks_resolved_dependencies(monkeypatch, dependency):
     import importlib.metadata

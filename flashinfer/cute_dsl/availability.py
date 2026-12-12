@@ -39,6 +39,7 @@ __all__ = [
     "is_cute_dsl_available",
     "is_rubin_cute_dsl_available",
     "is_cute_dsl_experimental_available",
+    "is_cuda_coop_cutlass_available",
     "is_cute_dsl_arch_supported",
     "cute_dsl_compile_arch",
     "require_cute_dsl_arch",
@@ -104,6 +105,76 @@ def is_cute_dsl_experimental_available() -> bool:
         is_cute_dsl_available()
         and importlib.util.find_spec("cutlass.experimental") is not None
     )
+
+
+@functools.cache
+def _probe_cuda_coop_cutlass_toolchain() -> bool:
+    if (
+        not is_cute_dsl_available()
+        or importlib.util.find_spec("cuda.coop.cutlass") is None
+    ):
+        return False
+    try:
+        from importlib import metadata
+        from packaging.version import Version
+
+        dsl_ver = Version(metadata.version("nvidia-cutlass-dsl"))
+        if dsl_ver < Version("4.9.0.dev1") or dsl_ver >= Version("5"):
+            return False
+
+        # Ensure the CUDA 13 CuTe DSL codegen backend is installed rather than
+        # a CUDA 12-only install (cuda.coop.cutlass requires CUDA 13 LTO-IR).
+        installed_dists = {
+            (dist.metadata["Name"] or "").lower().replace("_", "-")
+            for dist in metadata.distributions()
+        }
+        has_libs_dist = any(
+            name.startswith("nvidia-cutlass-dsl-libs-") for name in installed_dists
+        )
+        if has_libs_dist and "nvidia-cutlass-dsl-libs-cu13" not in installed_dists:
+            return False
+
+        import cuda.coop.cutlass  # noqa: F401
+        from cuda.coop.cutlass._compiler._nvrtc import resolve_compile_context
+
+        ctx = resolve_compile_context(("cub/version.cuh",))
+        if not ((13, 1) <= tuple(ctx.nvrtc_version) <= (13, 4)):
+            return False
+        if (
+            ctx.nvjitlink_version[0] != 13
+            or ctx.nvjitlink_version[1] < ctx.nvrtc_version[1]
+        ):
+            return False
+        return True
+    except Exception:
+        return False
+
+
+def is_cuda_coop_cutlass_available() -> bool:
+    r"""Return ``True`` when ``cuda.coop.cutlass`` and a compatible CUDA 13 /
+    CuTe DSL toolchain are available.
+
+    ``cuda-coop-cutlass`` requires ``nvidia-cutlass-dsl[cu13]>=4.9.0.dev1,<5``
+    together with CUDA 13 (13.1--13.4) NVRTC headers/compiler and a compatible
+    CUDA 13 ``nvJitLink`` for LTO-IR linking. Environments on CUDA 12, older
+    CuTe DSL versions, mismatched NVRTC/nvJitLink toolkits, or with
+    ``FLASHINFER_DISABLE_CUDA_COOP_CUTLASS=1`` return ``False`` so callers
+    cleanly fall back to non-``coop`` kernels.
+
+    Returns
+    -------
+    bool
+        ``True`` if ``cuda.coop.cutlass`` can compile and link LTO-IR kernels
+        in the current Python environment.
+    """
+    if os.environ.get("FLASHINFER_DISABLE_CUDA_COOP_CUTLASS", "0") == "1":
+        return False
+    return _probe_cuda_coop_cutlass_toolchain()
+
+
+is_cuda_coop_cutlass_available.cache_clear = (  # type: ignore[attr-defined]
+    _probe_cuda_coop_cutlass_toolchain.cache_clear
+)
 
 
 @functools.cache

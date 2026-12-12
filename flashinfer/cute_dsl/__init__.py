@@ -29,6 +29,7 @@ from .availability import (
     is_cute_dsl_available,
     is_rubin_cute_dsl_available,
     is_cute_dsl_experimental_available,
+    is_cuda_coop_cutlass_available,
     is_cute_dsl_arch_supported,
     require_cute_dsl_arch,
 )
@@ -85,6 +86,7 @@ __all__ = [
     "is_cute_dsl_available",
     "is_rubin_cute_dsl_available",
     "is_cute_dsl_experimental_available",
+    "is_cuda_coop_cutlass_available",
     "is_cute_dsl_arch_supported",
     "require_cute_dsl_arch",
 ]

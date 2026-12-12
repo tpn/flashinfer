@@ -30,6 +30,7 @@ from cutlass.cute.typing import AddressSpace, Numeric, Pointer, Type
 
 from .availability import (  # noqa: F401
     cute_dsl_compile_arch,
+    is_cuda_coop_cutlass_available,
     is_cute_dsl_arch_supported,
     is_cute_dsl_available,
     is_cute_dsl_experimental_available,
