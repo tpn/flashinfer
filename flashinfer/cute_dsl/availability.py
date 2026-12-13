@@ -46,6 +46,16 @@ __all__ = [
 ]
 
 
+def _safe_find_spec(name: str):
+    """Call :func:`importlib.util.find_spec` returning ``None`` when a parent
+    package in a dotted name (e.g. ``cuda`` or ``cuda.coop``) is absent.
+    """
+    try:
+        return importlib.util.find_spec(name)
+    except (ModuleNotFoundError, ValueError):
+        return None
+
+
 def is_cute_dsl_available() -> bool:
     r"""Return ``True`` when the optional CuTe DSL stack is importable.
 
@@ -62,8 +72,8 @@ def is_cute_dsl_available() -> bool:
         current Python environment.
     """
     return (
-        importlib.util.find_spec("cutlass") is not None
-        and importlib.util.find_spec("cutlass.cute") is not None
+        _safe_find_spec("cutlass") is not None
+        and _safe_find_spec("cutlass.cute") is not None
     )
 
 
@@ -84,7 +94,7 @@ def is_rubin_cute_dsl_available() -> bool:
     """
     return (
         is_cute_dsl_available()
-        and importlib.util.find_spec("cutlass.utils.rubin_helpers") is not None
+        and _safe_find_spec("cutlass.utils.rubin_helpers") is not None
     )
 
 
@@ -102,17 +112,13 @@ def is_cute_dsl_experimental_available() -> bool:
         ``True`` if ``cutlass.experimental`` is importable.
     """
     return (
-        is_cute_dsl_available()
-        and importlib.util.find_spec("cutlass.experimental") is not None
+        is_cute_dsl_available() and _safe_find_spec("cutlass.experimental") is not None
     )
 
 
 @functools.cache
 def _probe_cuda_coop_cutlass_toolchain() -> bool:
-    if (
-        not is_cute_dsl_available()
-        or importlib.util.find_spec("cuda.coop.cutlass") is None
-    ):
+    if not is_cute_dsl_available() or _safe_find_spec("cuda.coop.cutlass") is None:
         return False
     try:
         from importlib import metadata

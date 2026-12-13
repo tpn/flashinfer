@@ -609,3 +609,119 @@ def test_coop_nvrtc_family_arch_fallback(monkeypatch) -> None:
         no_jit_engine=True,
     )
     assert compiled is not None
+
+
+def test_safe_find_spec_missing_parent(monkeypatch) -> None:
+    """Verify missing-parent `find_spec` returns False rather than raising."""
+    import importlib.util
+    from flashinfer.cute_dsl import availability as avail_mod
+
+    def _missing_parent(_name: str):
+        raise ModuleNotFoundError("No module named 'cuda'")
+
+    orig_find = importlib.util.find_spec
+    monkeypatch.setattr(importlib.util, "find_spec", _missing_parent)
+    avail_mod.is_cuda_coop_cutlass_available.cache_clear()
+    try:
+        assert avail_mod.is_cuda_coop_cutlass_available() is False
+    finally:
+        monkeypatch.setattr(importlib.util, "find_spec", orig_find)
+        avail_mod.is_cuda_coop_cutlass_available.cache_clear()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_coop_010_histogram_fallback_parity(monkeypatch) -> None:
+    """Verify PyPI `cuda-coop-cutlass==0.1.0` (`_HAS_HISTOGRAM_COMPOSITE=False`)
+    parity across single-CTA, streaming, and multi-iteration multi-CTA (>32768).
+    """
+    from flashinfer.cute_dsl import availability as avail_mod
+
+    if not avail_mod.is_cuda_coop_cutlass_available():
+        pytest.skip("cuda.coop.cutlass toolchain unavailable")
+
+    from flashinfer.fused_moe.cute_dsl.blackwell_sm12x import (
+        moe_w4a16_route_pack as rp_mod,
+        moe_w4a16_route_pack_cute as coop_rp,
+    )
+
+    monkeypatch.setattr(rp_mod, "_COOP_DISABLED_KEYS", set())
+    monkeypatch.setattr(coop_rp, "_HAS_HISTOGRAM_COMPOSITE", False)
+    coop_rp._KERNEL_CACHE.clear()
+    for tokens, topk, num_experts, block_size, force_exact in (
+        (32, 4, 16, 8, False),
+        (2500, 4, 1024, 4, True),
+        (5200, 8, 64, 16, False),  # 41,600 routes > 32,768 multi-CTA grid_stride
+    ):
+        topk_ids = torch.randint(
+            -1, num_experts + 1, (tokens, topk), dtype=torch.int32, device="cuda"
+        )
+        kw = (
+            {
+                "packed_route_indices": torch.empty(
+                    tokens * topk + num_experts * block_size,
+                    dtype=torch.int32,
+                    device="cuda",
+                )
+            }
+            if force_exact
+            else {}
+        )
+        got = rp_mod.pack_topk_routes_by_expert(topk_ids, block_size, num_experts, **kw)
+        _assert_valid_route_pack(topk_ids, block_size, num_experts, got)
+    assert not rp_mod._COOP_DISABLED_KEYS
+    assert {k[4] for k in coop_rp._KERNEL_CACHE} >= {"single", "stream", "multi"}
+    coop_rp._KERNEL_CACHE.clear()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_coop_route_pack_per_config_negative_cache(monkeypatch) -> None:
+    """Verify negative compile-failure cache disables only the failing specialization
+    while transient runtime errors fall back without poisoning the cache.
+    """
+    from flashinfer.cute_dsl import availability as avail_mod
+
+    if not avail_mod.is_cuda_coop_cutlass_available():
+        pytest.skip("cuda.coop.cutlass toolchain unavailable")
+
+    from flashinfer.fused_moe.cute_dsl.blackwell_sm12x import (
+        moe_w4a16_route_pack as rp_mod,
+        moe_w4a16_route_pack_cute as coop_rp,
+    )
+
+    orig_coop = coop_rp.pack_topk_routes_by_expert_coop
+    calls = []
+    transient_once = {"raise": True}
+
+    def _stub(topk_ids, block_size, num_experts, **kw):
+        calls.append((int(topk_ids.numel()), int(block_size), int(num_experts)))
+        if int(num_experts) == 8 and int(topk_ids.numel()) > 8192:
+            raise coop_rp.CoopRoutePackCompileError(
+                "simulated multi-CTA NVRTC failure for num_experts=8"
+            )
+        if int(num_experts) == 16 and transient_once["raise"]:
+            transient_once["raise"] = False
+            raise RuntimeError("simulated transient runtime error")
+        return orig_coop(topk_ids, block_size, num_experts, **kw)
+
+    monkeypatch.setattr(rp_mod, "_COOP_DISABLED_KEYS", set())
+    monkeypatch.setattr(rp_mod, "_COOP_FALLBACK_WARNED", False)
+    monkeypatch.setattr(coop_rp, "_FAILED_COMPILE_KEYS", set())
+    monkeypatch.setattr(coop_rp, "pack_topk_routes_by_expert_coop", _stub)
+
+    # Multi-CTA failure on (bs=8, E=8) disables multi-CTA retries, but decode single-CTA still works.
+    ids_e8_multi = torch.randint(0, 8, (4500, 2), dtype=torch.int32, device="cuda")
+    ids_e8_single = torch.randint(0, 8, (16, 2), dtype=torch.int32, device="cuda")
+    ids_e16 = torch.randint(0, 16, (16, 2), dtype=torch.int32, device="cuda")
+
+    rp_mod.pack_topk_routes_by_expert(ids_e8_multi, 8, 8)
+    rp_mod.pack_topk_routes_by_expert(ids_e8_multi, 8, 8)
+    got_single = rp_mod.pack_topk_routes_by_expert(ids_e8_single, 8, 8)
+    _assert_valid_route_pack(ids_e8_single, 8, 8, got_single)
+
+    # Transient runtime error falls back once and succeeds on the next call.
+    rp_mod.pack_topk_routes_by_expert(ids_e16, 8, 16)
+    got_e16 = rp_mod.pack_topk_routes_by_expert(ids_e16, 8, 16)
+    _assert_valid_route_pack(ids_e16, 8, 16, got_e16)
+
+    assert calls == [(9000, 8, 8), (32, 8, 8), (32, 8, 16), (32, 8, 16)]
+    assert len(rp_mod._COOP_DISABLED_KEYS) == 1

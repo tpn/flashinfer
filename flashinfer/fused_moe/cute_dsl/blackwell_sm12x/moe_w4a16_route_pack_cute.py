@@ -48,6 +48,9 @@ _SmemAllocator = (
     getattr(getattr(cutlass, "memory", None), "SmemAllocator", None)
     or cutlass.utils.SmemAllocator
 )
+_HAS_HISTOGRAM_COMPOSITE = hasattr(coop, "histogram_init") and hasattr(
+    coop, "histogram_composite"
+)
 
 MAX_COOP_ROUTE_PACK_EXPERTS = 2048
 _MULTI_CTA_THRESHOLD = 8192
@@ -56,7 +59,12 @@ _RLD_DECODED_ITEMS_PER_THREAD = 4
 
 _MODULE_NAME = "w4a16_route_pack_coop"
 _KERNEL_CACHE: dict[tuple[Any, ...], Callable[..., Any]] = {}
+_FAILED_COMPILE_KEYS: set[tuple[Any, ...]] = set()
 _SOURCE_SHA256: str | None = None
+
+
+class CoopRoutePackCompileError(RuntimeError):
+    """Raised when ``cuda.coop.cutlass`` kernel compilation fails for a specialization."""
 
 
 def _ceil_div(a: int, b: int) -> int:
@@ -206,7 +214,13 @@ def _build_single_cta_coop_launcher(
 
         scratch = coop.TempStorage()
         block = coop.this_block()
-        s_counts = coop.histogram_init(block, bins=bins)
+        use_composite = _HAS_HISTOGRAM_COMPOSITE
+        if cutlass.const_expr(use_composite):
+            s_counts = coop.histogram_init(block, bins=bins)
+        else:
+            for b in cutlass.range_constexpr(bpt):
+                s_cursor[tidx + b * block_threads] = cutlass.Int32(0)
+            cute.arch.sync_threads()
 
         if cutlass.const_expr(not streaming):
             # Single-tile register path: read topk_ids ONCE in striped coalesced order.
@@ -229,12 +243,28 @@ def _build_single_cta_coop_launcher(
                             key = cutlass.Uint32(raw_i32)
                 mapped_keys[i] = key
 
-            coop.histogram_composite(
-                block,
-                mapped_keys,
-                s_counts,
-                algorithm="atomic",
-            )
+            if cutlass.const_expr(use_composite):
+                coop.histogram_composite(
+                    block,
+                    mapped_keys,
+                    s_counts,
+                    algorithm="atomic",
+                )
+            else:
+                tile_c = coop.histogram(
+                    block,
+                    mapped_keys,
+                    bins=bins,
+                    bins_per_thread=bpt,
+                    algorithm="atomic",
+                    temp_storage=scratch,
+                )
+                cute.arch.sync_threads()
+                for b in cutlass.range_constexpr(bpt):
+                    e_s = tidx + b * block_threads
+                    if e_s < num_experts:
+                        s_cursor[e_s] = tile_c[b]
+                cute.arch.sync_threads()
         else:
             # Multi-tile streaming fallback: accumulate directly in shared counters.
             for tile_start in range(0, live_numel, tile_items):
@@ -253,12 +283,28 @@ def _build_single_cta_coop_launcher(
                             else:
                                 key_cnt = cutlass.Uint32(raw_cnt_i32)
                     tile_keys[i] = key_cnt
-                coop.histogram_composite(
-                    block,
-                    tile_keys,
-                    s_counts,
-                    algorithm="atomic",
-                )
+                if cutlass.const_expr(use_composite):
+                    coop.histogram_composite(
+                        block,
+                        tile_keys,
+                        s_counts,
+                        algorithm="atomic",
+                    )
+                else:
+                    tile_c = coop.histogram(
+                        block,
+                        tile_keys,
+                        bins=bins,
+                        bins_per_thread=bpt,
+                        algorithm="atomic",
+                        temp_storage=scratch,
+                    )
+                    cute.arch.sync_threads()
+                    for b in cutlass.range_constexpr(bpt):
+                        e_s = tidx + b * block_threads
+                        if e_s < num_experts:
+                            s_cursor[e_s] = s_cursor[e_s] + tile_c[b]
+                    cute.arch.sync_threads()
 
         # Read shared per-expert counts directly in blocked order -> exclusive_sum.
         raw_cnt = coop.ThreadData(bpt, cutlass.Int32)
@@ -272,12 +318,17 @@ def _build_single_cta_coop_launcher(
             expert_id_td[b] = e
             c = cutlass.Int32(0)
             if e < num_experts:
-                c = s_counts[e]
+                if cutlass.const_expr(use_composite):
+                    c = s_counts[e]
+                else:
+                    c = s_cursor[e]
             raw_cnt[b] = c
             blks = (c + (block_size - 1)) // block_size
             blks_td[b] = blks
             pad_td[b] = blks * block_size
             active_td[b] = cutlass.Int32(1) if blks > 0 else cutlass.Int32(0)
+        if cutlass.const_expr(not use_composite):
+            cute.arch.sync_threads()
 
         total_padded_td = coop.ThreadData(1, cutlass.Int32)
         offset_td = coop.exclusive_sum(
@@ -477,8 +528,15 @@ def _build_multi_cta_coop_launcher(
                 )
             cute.arch.sync_threads()
 
+        scratch = coop.TempStorage()
         block = coop.this_block()
-        s_counts = coop.histogram_init(block, bins=bins)
+        use_composite = _HAS_HISTOGRAM_COMPOSITE
+        if cutlass.const_expr(use_composite):
+            s_counts = coop.histogram_init(block, bins=bins)
+        else:
+            acc_counts = coop.ThreadData(bpt, cutlass.Int32)
+            for b in cutlass.range_constexpr(bpt):
+                acc_counts[b] = cutlass.Int32(0)
 
         for tile_base in range(bidx * tile_items, live_numel, grid_stride):
             keys = coop.ThreadData(items_per_thread, cutlass.Uint32)
@@ -496,18 +554,34 @@ def _build_multi_cta_coop_launcher(
                         else:
                             key = cutlass.Uint32(raw_i32)
                 keys[i] = key
-            coop.histogram_composite(
-                block,
-                keys,
-                s_counts,
-                algorithm="atomic",
-            )
+            if cutlass.const_expr(use_composite):
+                coop.histogram_composite(
+                    block,
+                    keys,
+                    s_counts,
+                    algorithm="atomic",
+                )
+            else:
+                tile_c = coop.histogram(
+                    block,
+                    keys,
+                    bins=bins,
+                    bins_per_thread=bpt,
+                    algorithm="atomic",
+                    temp_storage=scratch,
+                )
+                for b in cutlass.range_constexpr(bpt):
+                    acc_counts[b] = acc_counts[b] + tile_c[b]
+                cute.arch.sync_threads()
 
         row_base = bidx * num_experts
         for b in cutlass.range_constexpr(bpt):
             e = tidx + b * block_threads
             if e < num_experts:
-                cta_counts_scratch[row_base + e] = s_counts[e]
+                if cutlass.const_expr(use_composite):
+                    cta_counts_scratch[row_base + e] = s_counts[e]
+                else:
+                    cta_counts_scratch[row_base + e] = acc_counts[b]
 
     @cute.kernel
     def _stage2_prefix_and_schedule(
@@ -748,6 +822,7 @@ def _get_compiled_coop_route_pack(
         major,
         minor,
         arch_override,
+        bool(_HAS_HISTOGRAM_COMPOSITE),
         tier_kind,
         block_threads,
         items_per_thread,
@@ -760,6 +835,10 @@ def _get_compiled_coop_route_pack(
     cached = _KERNEL_CACHE.get(cache_key)
     if cached is not None:
         return cached
+    if cache_key in _FAILED_COMPILE_KEYS:
+        raise CoopRoutePackCompileError(
+            f"Cached cuda.coop.cutlass compile failure for {cache_key}"
+        )
 
     if tier_kind == "multi":
         launcher = _build_multi_cta_coop_launcher(
@@ -784,9 +863,10 @@ def _get_compiled_coop_route_pack(
     emap_tag = "i64" if emap_dtype == torch.int64 else "i32"
     map_tag = f"map_{emap_tag}" if has_expert_map else "nomap"
     arch_tag = f"_{arch_override}" if arch_override else ""
+    hc_tag = f"_hc{int(bool(_HAS_HISTOGRAM_COMPOSITE))}"
     kernel_name = (
         f"{tier_kind}_t{block_threads}_ipt{items_per_thread}"
-        f"_bs{block_size}_e{num_experts}_{ids_tag}_{map_tag}{arch_tag}"
+        f"_bs{block_size}_e{num_experts}_{ids_tag}_{map_tag}{hc_tag}{arch_tag}"
     )
     compile_options = (
         f"--enable-tvm-ffi --gpu-arch {arch_override}"
@@ -853,14 +933,18 @@ def _get_compiled_coop_route_pack(
             no_jit_engine=no_jit_engine,
         )
 
-    compiled = build_and_load_cute_dsl_kernel(
-        _MODULE_NAME,
-        kernel_name,
-        lambda: _compile_specialization(False),
-        extra_key_files=(__file__,),
-        export_compile_fn=lambda: _compile_specialization(True),
-        source_sha256=_get_source_sha256(),
-    )
+    try:
+        compiled = build_and_load_cute_dsl_kernel(
+            _MODULE_NAME,
+            kernel_name,
+            lambda: _compile_specialization(False),
+            extra_key_files=(__file__,),
+            export_compile_fn=lambda: _compile_specialization(True),
+            source_sha256=_get_source_sha256(),
+        )
+    except Exception as exc:
+        _FAILED_COMPILE_KEYS.add(cache_key)
+        raise CoopRoutePackCompileError(str(exc)) from exc
     _KERNEL_CACHE[cache_key] = compiled
     return compiled
 
@@ -919,6 +1003,8 @@ def pack_topk_routes_by_expert_coop(
 
 
 __all__ = [
+    "CoopRoutePackCompileError",
     "MAX_COOP_ROUTE_PACK_EXPERTS",
+    "_select_coop_tier",
     "pack_topk_routes_by_expert_coop",
 ]

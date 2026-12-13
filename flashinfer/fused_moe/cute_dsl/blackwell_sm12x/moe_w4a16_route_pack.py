@@ -21,6 +21,7 @@ from .moe_w4a16_host import (
 
 logger = logging.getLogger(__name__)
 _COOP_FALLBACK_WARNED = False
+_COOP_DISABLED_KEYS: set[tuple[object, ...]] = set()
 _MAX_COOP_EXPERTS = 2048
 
 
@@ -300,12 +301,45 @@ def _pack_topk_routes_sort_kernel(
     tl.store(packed_route_indices + ranks, offsets, mask=valid)
 
 
+def _coop_specialization_key(
+    topk_ids: torch.Tensor,
+    max_packed_routes: int,
+    block_size: int,
+    num_experts: int,
+    expert_map: torch.Tensor | None,
+) -> tuple[object, ...]:
+    from .moe_w4a16_route_pack_cute import _select_coop_tier
+
+    major, minor = get_compute_capability(topk_ids.device)
+    tier_kind, block_threads, items_per_thread = _select_coop_tier(
+        int(topk_ids.numel()), int(max_packed_routes), int(num_experts)
+    )
+    return (
+        major,
+        minor,
+        tier_kind,
+        block_threads,
+        items_per_thread,
+        int(block_size),
+        int(num_experts),
+        topk_ids.dtype,
+        None if expert_map is None else expert_map.dtype,
+    )
+
+
 def _can_use_coop_route_pack(
     topk_ids: torch.Tensor,
+    max_packed_routes: int,
     block_size: int,
     num_experts: int,
     expert_map: torch.Tensor | None,
 ) -> bool:
+    """Return True when the ``cuda.coop.cutlass`` route-packing kernel can run.
+
+    Note: in production MoE dispatch, ``pack_topk_routes_by_expert`` is invoked
+    by ``B12xMoEWrapper`` (SM 12.0 / 12.1 W4A16 MoE); direct unit/benchmark
+    callers on any SM 8.0+ CUDA 13 GPU are also supported.
+    """
     if not is_cuda_coop_cutlass_available():
         return False
     if not topk_ids.is_cuda or topk_ids.dtype not in (torch.int32, torch.int64):
@@ -321,7 +355,14 @@ def _can_use_coop_route_pack(
         ):
             return False
     major, minor = get_compute_capability(topk_ids.device)
-    return major >= 8 and is_cute_dsl_arch_supported(major, minor)
+    if not (major >= 8 and is_cute_dsl_arch_supported(major, minor)):
+        return False
+    return (
+        _coop_specialization_key(
+            topk_ids, max_packed_routes, block_size, num_experts, expert_map
+        )
+        not in _COOP_DISABLED_KEYS
+    )
 
 
 def pack_topk_routes_by_expert(
@@ -401,7 +442,11 @@ def pack_topk_routes_by_expert(
         return packed_route_indices, block_expert_ids, packed_route_count
 
     if _can_use_coop_route_pack(
-        topk_ids, int(block_size), int(num_experts), expert_map
+        topk_ids,
+        max_packed_routes,
+        int(block_size),
+        int(num_experts),
+        expert_map,
     ):
         try:
             from .moe_w4a16_route_pack_cute import pack_topk_routes_by_expert_coop
@@ -418,11 +463,30 @@ def pack_topk_routes_by_expert(
             )
         except Exception as exc:  # noqa: BLE001 -- graceful runtime fallback to Triton
             global _COOP_FALLBACK_WARNED
-            if not _COOP_FALLBACK_WARNED:
+            from .moe_w4a16_route_pack_cute import CoopRoutePackCompileError
+
+            if isinstance(exc, CoopRoutePackCompileError):
+                spec_key = _coop_specialization_key(
+                    topk_ids,
+                    max_packed_routes,
+                    int(block_size),
+                    int(num_experts),
+                    expert_map,
+                )
+                if spec_key not in _COOP_DISABLED_KEYS:
+                    _COOP_DISABLED_KEYS.add(spec_key)
+                    logger.warning(
+                        "Disabling cuda.coop.cutlass W4A16 route packing for "
+                        "specialization %s and falling back to Triton after "
+                        "compilation error: %s",
+                        spec_key,
+                        exc,
+                    )
+            elif not _COOP_FALLBACK_WARNED:
                 _COOP_FALLBACK_WARNED = True
                 logger.warning(
-                    "Falling back to Triton W4A16 route packing after "
-                    "cuda.coop.cutlass compilation error: %s",
+                    "Falling back to Triton W4A16 route packing after runtime "
+                    "cuda.coop.cutlass error: %s",
                     exc,
                 )
 
