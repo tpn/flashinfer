@@ -48,7 +48,9 @@ def test_tcgen05_coop_router_cpu_rejection_and_experimental_tag():
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
-def test_tcgen05_coop_router_domain_and_capability_guards():
+def test_tcgen05_coop_router_domain_and_capability_guards(monkeypatch):
+    from flashinfer.experimental.tcgen05_coop_router import backend as router_backend
+
     x = torch.randn((8, 256), device="cuda", dtype=torch.bfloat16)
     w_bad_e = torch.randn((64, 256), device="cuda", dtype=torch.bfloat16)
     assert not is_tcgen05_fused_router_supported(x, w_bad_e, top_k=8)
@@ -66,6 +68,49 @@ def test_tcgen05_coop_router_domain_and_capability_guards():
                 warnings.simplefilter("ignore", ExperimentalWarning)
                 with pytest.raises(RuntimeError, match="SM10x"):
                     tcgen05_fused_router_topk_softmax(x, w_ok, top_k=8)
+
+    # Verify stride(-1) == 1 and 16-byte alignment predicates match _validate_inputs
+    # even when the target device capability is SM10x.
+    if is_cuda_coop_cutlass_available():
+        monkeypatch.setattr(
+            router_backend, "get_compute_capability", lambda _d: (10, 0)
+        )
+        monkeypatch.setattr(
+            router_backend, "is_cute_dsl_arch_supported", lambda _maj, _min: True
+        )
+        assert is_tcgen05_fused_router_supported(x, w_ok, top_k=8)
+
+        x_strided = torch.randn((8, 512), device="cuda", dtype=torch.bfloat16)[:, ::2]
+        assert x_strided.shape == (8, 256) and x_strided.stride(-1) == 2
+        assert not is_tcgen05_fused_router_supported(x_strided, w_ok, top_k=8)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", ExperimentalWarning)
+            with pytest.raises(ValueError, match="row-major contiguous"):
+                tcgen05_fused_router_topk_softmax(x_strided, w_ok, top_k=8)
+
+        # Isolate pointer alignment (16B-aligned row stride 528B, +2B pointer offset).
+        x_bad_ptr = torch.randn((8, 264), device="cuda", dtype=torch.bfloat16)[:, 1:257]
+        assert x_bad_ptr.shape == (8, 256) and (x_bad_ptr.stride(0) * 2) % 16 == 0
+        assert (x_bad_ptr.data_ptr() % 16) != 0
+        assert not is_tcgen05_fused_router_supported(x_bad_ptr, w_ok, top_k=8)
+
+        # Isolate row-stride alignment (16B-aligned base pointer, 514B row stride).
+        x_bad_stride = torch.randn((8, 257), device="cuda", dtype=torch.bfloat16)[
+            :, :256
+        ]
+        assert x_bad_stride.shape == (8, 256) and (x_bad_stride.data_ptr() % 16) == 0
+        assert (x_bad_stride.stride(0) * 2) % 16 != 0
+        assert not is_tcgen05_fused_router_supported(x_bad_stride, w_ok, top_k=8)
+
+        # Isolate CuTe DSL arch-probe rejection on an SM10x target.
+        monkeypatch.setattr(
+            router_backend, "is_cute_dsl_arch_supported", lambda _maj, _min: False
+        )
+        assert not is_tcgen05_fused_router_supported(x, w_ok, top_k=8)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", ExperimentalWarning)
+            with pytest.raises(RuntimeError, match="CuTe DSL arch support"):
+                tcgen05_fused_router_topk_softmax(x, w_ok, top_k=8)
 
 
 @pytest.mark.skipif(

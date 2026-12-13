@@ -30,7 +30,10 @@ from typing import Any, Callable, Optional
 
 import torch
 
-from ...cute_dsl.availability import is_cuda_coop_cutlass_available
+from ...cute_dsl.availability import (
+    is_cuda_coop_cutlass_available,
+    is_cute_dsl_arch_supported,
+)
 from ...jit.cute_dsl_core import _hash_source_files, build_and_load_cute_dsl_kernel
 from ...utils import get_compute_capability
 
@@ -144,14 +147,16 @@ def is_tcgen05_coop_router_supported(
         return False
     if top_k < 1 or top_k > 32 or top_k > num_experts:
         return False
+    if hidden_states.stride(-1) != 1 or router_weight.stride(-1) != 1:
+        return False
     if (hidden_states.data_ptr() % 16) != 0 or (router_weight.data_ptr() % 16) != 0:
         return False
     if (hidden_states.stride(0) * 2) % 16 != 0 or (
         router_weight.stride(0) * 2
     ) % 16 != 0:
         return False
-    major, _ = get_compute_capability(hidden_states.device)
-    return major == 10
+    major, minor = get_compute_capability(hidden_states.device)
+    return major == 10 and is_cute_dsl_arch_supported(major, minor)
 
 
 def _validate_inputs(
@@ -220,10 +225,10 @@ def _validate_inputs(
         )
 
     major, minor = get_compute_capability(hidden_states.device)
-    if major != 10:
+    if major != 10 or not is_cute_dsl_arch_supported(major, minor):
         raise RuntimeError(
-            f"tcgen05_fused_router_topk_softmax requires an SM10x device with tcgen05/TMEM, "
-            f"found sm_{major}{minor}"
+            f"tcgen05_fused_router_topk_softmax requires an SM10x device with "
+            f"CuTe DSL arch support and tcgen05/TMEM, found sm_{major}{minor}"
         )
 
     if topk_ids is None:
